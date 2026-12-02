@@ -464,7 +464,7 @@ const K={
 //  FIREBASE — Synchronisation temps réel multi-postes
 // ══════════════════════════════════════════════════════════════════
 // Configuration du projet MFR-Neracais-RH
-const APP_VERSION="v177";
+const APP_VERSION="v178";
 const firebaseConfig = {
   apiKey: "AIzaSyAJNsp-EY6DkT8AWa0824HuZh2Wu2Frce4",
   authDomain: "gestion-rh-mfr-du-neracais.firebaseapp.com",
@@ -507,7 +507,8 @@ async function initFirebase(){
       getDoc: fsMod.getDoc,
       setDoc: fsMod.setDoc,
       onSnapshot: fsMod.onSnapshot,
-      collection: fsMod.collection
+      collection: fsMod.collection,
+      runTransaction: fsMod.runTransaction
     };
     fbReady = true;
     console.log("✅ Firebase connecté");
@@ -532,6 +533,42 @@ async function fbSave(key, data){
     console.error(`Erreur sauvegarde ${key}:`, e);
     fbSyncEnCours[key] = false;
     return false;
+  }
+}
+
+// Enregistrement FUSIONNÉ d'un horaire salarié : ne réécrit que ce salarié sur la version
+// la plus fraîche (transaction atomique), pour ne jamais écraser la saisie d'un collègue.
+async function saveHoraireMembre(mid, valeur){
+  // 1) Mise à jour locale immédiate (l'écran reflète la saisie tout de suite)
+  const local={...(A.s.horaires||{})};
+  if(valeur==null) delete local[mid]; else local[mid]=valeur;
+  A.s.horaires=local; K.s("horaires",local); if(typeof rebuildHOR==="function") rebuildHOR();
+  if(!(fbReady && fbDB)) return;
+  const ref=window._fs.doc(fbDB,"mfr-rh","horaires");
+  const appliquer=(distant)=>{ const d=(distant&&typeof distant==="object")?{...distant}:{}; if(valeur==null) delete d[mid]; else d[mid]=valeur; return d; };
+  try{
+    fbSyncEnCours["horaires"]=true;
+    if(window._fs.runTransaction){
+      let fusion=null;
+      await window._fs.runTransaction(fbDB, async (tx)=>{
+        const snap=await tx.get(ref);
+        let distant={}; try{ distant=(snap.exists()&&snap.data().data)?JSON.parse(snap.data().data):{}; }catch(e){}
+        fusion=appliquer(distant);
+        tx.set(ref,{data:JSON.stringify(fusion),maj:new Date().toISOString()});
+      });
+      if(fusion){ A.s.horaires=fusion; K.s("horaires",fusion); if(typeof rebuildHOR==="function") rebuildHOR(); if(typeof A.r==="function") A.r(); }
+    } else {
+      const snap=await window._fs.getDoc(ref);
+      let distant={}; try{ distant=(snap.exists()&&snap.data().data)?JSON.parse(snap.data().data):{}; }catch(e){}
+      const fusion=appliquer(distant);
+      await window._fs.setDoc(ref,{data:JSON.stringify(fusion),maj:new Date().toISOString()});
+      A.s.horaires=fusion; K.s("horaires",fusion); if(typeof rebuildHOR==="function") rebuildHOR(); if(typeof A.r==="function") A.r();
+    }
+    setTimeout(()=>{ fbSyncEnCours["horaires"]=false; },800);
+  }catch(e){
+    console.error("saveHoraireMembre",e);
+    fbSyncEnCours["horaires"]=false;
+    try{ await fbSave("horaires", A.s.horaires); }catch(_){}
   }
 }
 
@@ -1110,7 +1147,7 @@ function bMdlND(){
     const fr=document.getElementById("nd-fr").value;
     const co=document.getElementById("nd-co").value;
     if(!ty||!dd){alert("Renseignez le type et la date.");return;}
-    const mb=A.s.eq.find(m=>m.id===A.s.user?.id);
+    const mb=A.s.eq.find(m=>m.id===A.s.user?.id)||A.s.user;
 
     // Cas TÉLÉTRAVAIL : calcul en heures
     if(ty==="Télétravail"){
@@ -1422,7 +1459,7 @@ function bMdlNO(){
   document.getElementById("omsb").onclick=()=>{
     const ty=document.getElementById("omty").value,ob=document.getElementById("omob").value,dd=document.getElementById("omdd").value,hd=document.getElementById("omhd").value,ld=document.getElementById("omld").value,ve=document.getElementById("omve").value,hr=document.getElementById("omhr").value,lr=document.getElementById("omlr").value;
     if(!ty||!ob||!dd||!hd||!ld||!ve){alert("Merci de renseigner le type, l'objet, la date, l'heure et le lieu de départ, et le véhicule.");return;}
-    const mb=A.s.eq.find(m=>m.id===A.s.user?.id);
+    const mb=A.s.eq.find(m=>m.id===A.s.user?.id)||A.s.user;
     const o={id:uid(),cr:today2(),st:ST.ATT,mid:mb.id,nm:`${mb.nom} ${mb.pr}`,sv:mb.sv,em:mb.em,ty,ob,dd,hd,ld,hr,lr,ve,dests:omD.filter(d=>d.dest.trim()),as:getAS()};
     A.save("ord",[...A.s.ord,o]);omD=[{dest:"",jeu:""}];A.set({modal:null});A.toast("Ordre de mission soumis ✓ — en attente de validation");
   };
@@ -1827,8 +1864,7 @@ function bMdlHorEdit(){
   const rst=document.getElementById("hor-reset");
   if(rst) rst.onclick=()=>{
     if(!confirm("Rétablir l'horaire d'origine de cette personne ?")) return;
-    const hs={...(A.s.horaires||{})}; delete hs[mid];
-    A.save("horaires",hs); rebuildHOR(); A.set({modal:null}); A.toast("Horaire d'origine rétabli ✓","success");
+    saveHoraireMembre(mid, null); A.set({modal:null}); A.toast("Horaire d'origine rétabli ✓","success");
   };
   const s=document.getElementById("hor-save");
   if(s) s.onclick=()=>{
@@ -1857,7 +1893,7 @@ function bMdlHorEdit(){
     } else {
       hs[mid]={jNormal, lb:(HOR[mid]?.lb)};
     }
-    A.save("horaires",hs); rebuildHOR();
+    saveHoraireMembre(mid, hs[mid]);
     A.set({modal:null}); A.toast(`Horaire de ${m_nom(mid)} enregistré ✓`,"success");
   };
 }
@@ -7188,7 +7224,7 @@ Conseils :
   if(bbrouil)bbrouil.onclick=()=>{
     const ob=document.getElementById("fr-ob")?.value||"(sans titre)";
     const dt=document.getElementById("fr-dt")?.value||today2();
-    const mb=A.s.eq.find(m=>m.id===A.s.user?.id);
+    const mb=A.s.eq.find(m=>m.id===A.s.user?.id)||A.s.user;
     if(!mb)return;
     const fiche={id:uid(),cr:today2(),st:"Brouillon",mid:mb.id,nm:`${mb.nom} ${mb.pr}`,sv:mb.sv,em:mb.em||"",
       objet:ob,date:dt,lignesKm:[...lignesKm],lignesFrais:[...lignesFrais],pj:[...pj],
@@ -7212,7 +7248,7 @@ Conseils :
       alert("⚠ Un justificatif est obligatoire pour tout frais (repas, péage, fournitures…).\nAjoutez au moins une pièce jointe avant de soumettre.");
       return;
     }
-    const mb=A.s.eq.find(m=>m.id===A.s.user?.id);
+    const mb=A.s.eq.find(m=>m.id===A.s.user?.id)||A.s.user;
     const km=lignesKm.reduce((s,l)=>s+(l.km||0)*(l.ar?2:1)*TAUX_KM,0);
     const frais=lignesFrais.reduce((s,l)=>s+(parseFloat(l.montant)||0),0);
     const total=km+frais;
@@ -8942,7 +8978,7 @@ function bHR(){
   const nx=document.getElementById("hnx");
   if(nx)nx.onclick=()=>{const d=new Date(hLun+"T12:00:00");d.setDate(d.getDate()+7);hLun=d.toISOString().split("T")[0];A.r();};
 
-  const mb=A.s.eq.find(m=>m.id===A.s.user?.id);
+  const mb=A.s.eq.find(m=>m.id===A.s.user?.id)||A.s.user;
 
   
   document.querySelectorAll("[data-conf]").forEach(b=>{
