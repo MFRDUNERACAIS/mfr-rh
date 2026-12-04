@@ -464,7 +464,7 @@ const K={
 //  FIREBASE — Synchronisation temps réel multi-postes
 // ══════════════════════════════════════════════════════════════════
 // Configuration du projet MFR-Neracais-RH
-const APP_VERSION="v178";
+const APP_VERSION="v181";
 const firebaseConfig = {
   apiKey: "AIzaSyAJNsp-EY6DkT8AWa0824HuZh2Wu2Frce4",
   authDomain: "gestion-rh-mfr-du-neracais.firebaseapp.com",
@@ -570,6 +570,110 @@ async function saveHoraireMembre(mid, valeur){
     fbSyncEnCours["horaires"]=false;
     try{ await fbSave("horaires", A.s.horaires); }catch(_){}
   }
+}
+
+// Enregistrement FUSIONNÉ d'une collection-liste (frais, demandes, missions, devis) :
+// fusionne la liste locale avec la version distante la plus fraîche (par identifiant),
+// pour qu'un enregistrement concurrent d'un collègue ne puisse plus effacer une demande.
+function _clefId(x){ return x&&x.id!=null?("#"+x.id):null; }
+function _clefHeu(x){ return (x&&x.mid!=null&&x.dt!=null)?(x.mid+"|"+x.dt):(x&&x.id!=null?("#"+x.id):null); }
+function _fusionParClef(primaire, secondaire, clefFn){
+  const cl=clefFn||_clefId;
+  const vus=new Set((primaire||[]).map(cl).filter(v=>v!=null));
+  const extra=(secondaire||[]).filter(x=>{ const c=cl(x); return c!=null && !vus.has(c); });
+  return [...(primaire||[]), ...extra];
+}
+// Suppression atomique : retire de la version distante la plus fraîche les items à retirer,
+// en préservant toutes les saisies concurrentes des collègues.
+async function supprimerDe(key, estASupprimer){
+  const local=(Array.isArray(A.s[key])?A.s[key]:[]).filter(x=>!estASupprimer(x));
+  K.s(key,local); A.set({[key]:local});
+  if(!(fbReady && fbDB && FB_COLLECTIONS.includes(key))) return local;
+  const ref=window._fs.doc(fbDB,"mfr-rh",key);
+  try{
+    fbSyncEnCours[key]=true;
+    let res=null;
+    if(window._fs.runTransaction){
+      await window._fs.runTransaction(fbDB, async(tx)=>{
+        const snap=await tx.get(ref);
+        let distant=[]; try{ distant=(snap.exists()&&snap.data().data)?JSON.parse(snap.data().data):[]; }catch(e){}
+        if(!Array.isArray(distant)) distant=[];
+        res=distant.filter(x=>!estASupprimer(x));
+        tx.set(ref,{data:JSON.stringify(res),maj:new Date().toISOString()});
+      });
+    } else {
+      const snap=await window._fs.getDoc(ref);
+      let distant=[]; try{ distant=(snap.exists()&&snap.data().data)?JSON.parse(snap.data().data):[]; }catch(e){}
+      if(!Array.isArray(distant)) distant=[];
+      res=distant.filter(x=>!estASupprimer(x));
+      await window._fs.setDoc(ref,{data:JSON.stringify(res),maj:new Date().toISOString()});
+    }
+    if(res){ K.s(key,res); A.set({[key]:res}); }
+    setTimeout(()=>{ fbSyncEnCours[key]=false; },800);
+    return res;
+  }catch(e){ console.error("supprimerDe "+key,e); fbSyncEnCours[key]=false; try{ await fbSave(key,local); }catch(_){} return local; }
+}
+async function fusionSave(key, nouvelleListe, clefFn){
+  const arr=Array.isArray(nouvelleListe)?nouvelleListe:[];
+  K.s(key,arr); A.set({[key]:arr}); // MàJ locale + affichage immédiats
+  if(!(fbReady && fbDB && FB_COLLECTIONS.includes(key))) return arr;
+  const ref=window._fs.doc(fbDB,"mfr-rh",key);
+  try{
+    fbSyncEnCours[key]=true;
+    let res=null;
+    if(window._fs.runTransaction){
+      await window._fs.runTransaction(fbDB, async(tx)=>{
+        const snap=await tx.get(ref);
+        let distant=[]; try{ distant=(snap.exists()&&snap.data().data)?JSON.parse(snap.data().data):[]; }catch(e){}
+        if(!Array.isArray(distant)) distant=[];
+        res=_fusionParClef(arr, distant, clefFn);
+        tx.set(ref,{data:JSON.stringify(res),maj:new Date().toISOString()});
+      });
+    } else {
+      const snap=await window._fs.getDoc(ref);
+      let distant=[]; try{ distant=(snap.exists()&&snap.data().data)?JSON.parse(snap.data().data):[]; }catch(e){}
+      if(!Array.isArray(distant)) distant=[];
+      res=_fusionParClef(arr, distant, clefFn);
+      await window._fs.setDoc(ref,{data:JSON.stringify(res),maj:new Date().toISOString()});
+    }
+    if(res){ K.s(key,res); A.set({[key]:res}); }
+    setTimeout(()=>{ fbSyncEnCours[key]=false; },800);
+    return res;
+  }catch(e){ console.error("fusionSave "+key,e); fbSyncEnCours[key]=false; try{ await fbSave(key,arr); }catch(_){} return arr; }
+}
+
+// Mise à jour synchronisée d'UN SEUL membre (ex. solde annuel après validation d'une semaine) :
+// applique la transformation sur la version distante la plus fraîche de l'équipe, sans toucher
+// aux autres fiches (préserve les modifications concurrentes). Incrément sûr.
+async function majMembre(mid, transform){
+  const base0=Array.isArray(A.s.eq)?A.s.eq.slice():[]; // équipe AVANT transformation (base de repli sûre)
+  const appliquer=(arr)=>(Array.isArray(arr)?arr:[]).map(m=>(m&&m.id===mid)?transform({...m}):m);
+  const local=appliquer(base0);
+  K.s("eq",local); A.set({eq:local}); // MàJ locale + affichage immédiats
+  if(!(fbReady && fbDB && FB_COLLECTIONS.includes("eq"))) return local;
+  const ref=window._fs.doc(fbDB,"mfr-rh","eq");
+  try{
+    fbSyncEnCours["eq"]=true;
+    let res=null;
+    if(window._fs.runTransaction){
+      await window._fs.runTransaction(fbDB, async(tx)=>{
+        const snap=await tx.get(ref);
+        let distant=[]; try{ distant=(snap.exists()&&snap.data().data)?JSON.parse(snap.data().data):[]; }catch(e){}
+        if(!Array.isArray(distant)||!distant.length) distant=base0; // garde-fou anti-vidage (base non transformée)
+        res=appliquer(distant);
+        tx.set(ref,{data:JSON.stringify(res),maj:new Date().toISOString()});
+      });
+    } else {
+      const snap=await window._fs.getDoc(ref);
+      let distant=[]; try{ distant=(snap.exists()&&snap.data().data)?JSON.parse(snap.data().data):[]; }catch(e){}
+      if(!Array.isArray(distant)||!distant.length) distant=base0;
+      res=appliquer(distant);
+      await window._fs.setDoc(ref,{data:JSON.stringify(res),maj:new Date().toISOString()});
+    }
+    if(res){ K.s("eq",res); A.set({eq:res}); }
+    setTimeout(()=>{ fbSyncEnCours["eq"]=false; },800);
+    return res;
+  }catch(e){ console.error("majMembre",e); fbSyncEnCours["eq"]=false; try{ await fbSave("eq",A.s.eq); }catch(_){} return local; }
 }
 
 // ── Pièces jointes des procédures : un document Firestore par fichier (limite 1 Mo par document)
@@ -1009,7 +1113,7 @@ function bDM(){
         }
       }
       const newDem=dem.map(x=>x.id===id?{...x,st,mo:mo||"",dateRep:today2(),valPar:nomValidateur()}:x);
-      A.save("dem",newDem);
+      fusionSave("dem",newDem);
       A.toast(st===ST.APP?(d.ty==="Formation"?"✅ Demande approuvée · formation ajoutée à l'onglet Formations":"✅ Demande approuvée"):"✗ Demande refusée",st===ST.APP?"success":"error");
     };
   });
@@ -1030,7 +1134,7 @@ function bDM(){
       const d=dem.find(x=>x.id===b.dataset.annDem); if(!d) return;
       if(!confirm(d.st===ST.APP?"Annuler définitivement cette demande approuvée ?\nL'absence sera retirée et le solde restauré.":"Annuler cette demande ?")) return;
       if(d.st===ST.APP) reverseDemande(d);
-      A.save("dem",dem.map(x=>x.id===d.id?{...x,st:ST.ANN,annulDemandee:false}:x));
+      fusionSave("dem",dem.map(x=>x.id===d.id?{...x,st:ST.ANN,annulDemandee:false}:x));
       A.toast("Demande annulée","warn");
     };
   });
@@ -1038,7 +1142,7 @@ function bDM(){
   document.querySelectorAll("[data-req-annul]").forEach(b=>{
     b.onclick=()=>{
       if(!confirm("Demander l'annulation de cette demande approuvée ?\nLa direction devra la valider.")) return;
-      A.save("dem",dem.map(x=>x.id===b.dataset.reqAnnul?{...x,annulDemandee:true,annulDate:today2()}:x));
+      fusionSave("dem",dem.map(x=>x.id===b.dataset.reqAnnul?{...x,annulDemandee:true,annulDate:today2()}:x));
       A.toast("Demande d'annulation envoyée à la direction","success");
     };
   });
@@ -1048,14 +1152,14 @@ function bDM(){
       const d=dem.find(x=>x.id===b.dataset.valAnnul); if(!d) return;
       if(!confirm("Valider l'annulation ? L'absence sera retirée et le solde restauré.")) return;
       reverseDemande(d);
-      A.save("dem",dem.map(x=>x.id===d.id?{...x,st:ST.ANN,annulDemandee:false}:x));
+      fusionSave("dem",dem.map(x=>x.id===d.id?{...x,st:ST.ANN,annulDemandee:false}:x));
       A.toast("Annulation validée · absence et solde mis à jour","success");
     };
   });
   // Direction : REFUSER l'annulation demandée
   document.querySelectorAll("[data-ref-annul]").forEach(b=>{
     b.onclick=()=>{
-      A.save("dem",dem.map(x=>x.id===b.dataset.refAnnul?{...x,annulDemandee:false}:x));
+      fusionSave("dem",dem.map(x=>x.id===b.dataset.refAnnul?{...x,annulDemandee:false}:x));
       A.toast("Annulation refusée · la demande reste approuvée","warn");
     };
   });
@@ -1169,7 +1273,7 @@ function bMdlND(){
       }
       const d={id:uid(),cr:today2(),ty,dd,df,fr:frLabel,th,nj:0,co,st:ST.ATT,
         mid:mb.id,nm:`${mb.nom} ${mb.pr}`,sv:mb.sv};
-      A.save("dem",[...A.s.dem,d]);
+      fusionSave("dem",[...A.s.dem,d]);
       A.set({modal:null});
       A.toast(`Demande de télétravail soumise ✓ (${fH(th)})`,"success");
       return;
@@ -1179,7 +1283,7 @@ function bMdlND(){
     const nj=nJO(dd,df,fr==="Journée entière"?1:0.5);
     const d={id:uid(),cr:today2(),ty,dd,df,fr,nj,co,st:ST.ATT,
       mid:mb.id,nm:`${mb.nom} ${mb.pr}`,sv:mb.sv};
-    A.save("dem",[...A.s.dem,d]);
+    fusionSave("dem",[...A.s.dem,d]);
     A.set({modal:null});
     A.toast(`Demande de ${ty} soumise ✓ — en attente de validation`,"success");
   };
@@ -1224,7 +1328,7 @@ function bMdlVD(){
         }
       }
       const newDem=A.s.dem.map(x=>x.id===id?{...x,st,mo,dateRep:today2()}:x);
-      A.save("dem",newDem);A.set({modal:null});
+      fusionSave("dem",newDem);A.set({modal:null});
       A.toast(st===ST.APP?"✅ Approuvée":"✗ Refusée",st===ST.APP?"success":"error");
     };
   });
@@ -1251,7 +1355,7 @@ function bMdlAD(){
   document.getElementById("ad-confirm").onclick=()=>{
     const {id}=A.s.modal.data||{};
     const newDem=A.s.dem.map(x=>x.id===id?{...x,st:ST.ANN}:x);
-    A.save("dem",newDem);A.set({modal:null});
+    fusionSave("dem",newDem);A.set({modal:null});
     A.toast("Demande annulée","warn");
   };
 }
@@ -1446,7 +1550,7 @@ function bOM(){
   {const s=document.getElementById("om-filtre-pers");if(s)s.onchange=()=>{A.s.omFiltrePers=s.value;A.r();};}
   document.querySelectorAll("[data-om-mois]").forEach(btn=>{btn.onclick=()=>{const ym=btn.dataset.omMois;const cur=A.s.omMoisOuverts||[];A.s.omMoisOuverts=cur.includes(ym)?cur.filter(x=>x!==ym):[...cur,ym];A.r();};});
   const b=document.getElementById("bnom");if(b){omD=[{dest:"",jeu:""}];b.onclick=()=>A.set({modal:{ty:"no"}});}
-  document.querySelectorAll("[data-vom]").forEach(b=>{b.onclick=()=>{const id=b.dataset.vom,st=b.dataset.voms;if(st===ST.ANN&&!confirm("Annuler cet ordre de mission ?"))return;const l=A.s.ord.map(o=>o.id===id?{...o,st,dv:today2()}:o);A.save("ord",l);A.toast(`Ordre de mission ${st.toLowerCase()} ✓`,st===ST.APP?"success":st===ST.ANN?"warn":"error");};});
+  document.querySelectorAll("[data-vom]").forEach(b=>{b.onclick=()=>{const id=b.dataset.vom,st=b.dataset.voms;if(st===ST.ANN&&!confirm("Annuler cet ordre de mission ?"))return;const l=A.s.ord.map(o=>o.id===id?{...o,st,dv:today2()}:o);fusionSave("ord",l);A.toast(`Ordre de mission ${st.toLowerCase()} ✓`,st===ST.APP?"success":st===ST.ANN?"warn":"error");};});
   document.querySelectorAll("[data-pom]").forEach(b=>{b.onclick=()=>{const o=A.s.ord.find(x=>x.id===b.dataset.pom);if(o)pdfOM(o);};});
   document.querySelectorAll("[data-dom]").forEach(b=>{b.onclick=()=>{const o=A.s.ord.find(x=>x.id===b.dataset.dom);if(o)A.set({modal:{ty:"do",data:{o}}});};});
 }
@@ -1461,11 +1565,11 @@ function bMdlNO(){
     if(!ty||!ob||!dd||!hd||!ld||!ve){alert("Merci de renseigner le type, l'objet, la date, l'heure et le lieu de départ, et le véhicule.");return;}
     const mb=A.s.eq.find(m=>m.id===A.s.user?.id)||A.s.user;
     const o={id:uid(),cr:today2(),st:ST.ATT,mid:mb.id,nm:`${mb.nom} ${mb.pr}`,sv:mb.sv,em:mb.em,ty,ob,dd,hd,ld,hr,lr,ve,dests:omD.filter(d=>d.dest.trim()),as:getAS()};
-    A.save("ord",[...A.s.ord,o]);omD=[{dest:"",jeu:""}];A.set({modal:null});A.toast("Ordre de mission soumis ✓ — en attente de validation");
+    fusionSave("ord",[...A.s.ord,o]);omD=[{dest:"",jeu:""}];A.set({modal:null});A.toast("Ordre de mission soumis ✓ — en attente de validation");
   };
 }
 function rMdlDO(){const {o}=A.s.modal.data;const dr=(o.dests||[]).map(d=>`<tr><td style="padding:6px 10px;border-top:1px solid #EDE8D8">${d.dest||"—"}</td><td style="padding:6px 10px;border-top:1px solid #EDE8D8">${d.jeu||"—"}</td></tr>`).join("");return mdl("Détail — Ordre de mission",`<div class="g2" style="margin-bottom:12px">${[["Salarié",o.nm],["Service",o.sv],["Date",fD(o.dd)],["Véhicule",o.ve==="oui"?"Oui":"Non"],["Départ",`${o.hd} — ${o.ld}`],["Retour",`${o.hr||"—"} — ${o.lr||"—"}`]].map(([k,v])=>`<div style="background:#FAF7F0;border-radius:8px;padding:8px 12px"><div style="font-size:15px;color:#888;text-transform:uppercase;letter-spacing:.5px;margin-bottom:2px">${k}</div><div style="font-size:16px;font-weight:600">${v}</div></div>`).join("")}</div><div style="background:#FAF7F0;border-radius:8px;padding:10px 12px;margin-bottom:12px"><div style="font-size:15px;color:#888;margin-bottom:4px">OBJET</div><div style="font-size:16px">${o.ob}</div></div>${(o.dests||[]).length>0?`<table style="width:100%;border-collapse:collapse;font-size:15px;margin-bottom:12px"><thead><tr style="background:#EEF2E6"><th style="padding:6px 10px;text-align:left;font-weight:700">Destination</th><th style="padding:6px 10px;text-align:left;font-weight:700">Jeune concerné</th></tr></thead><tbody>${dr}</tbody></table>`:""}<div style="display:flex;gap:8px;justify-content:flex-end">${o.st===ST.APP?`<button class="btn bg bsm" id="dprt">🖨 PDF</button>`:""} ${A.s.role==="direction"&&o.st===ST.ATT?`<button class="btn bs bsm" id="dva">✓ Valider</button><button class="btn bd bsm" id="dre">✗ Refuser</button>`:""}</div>`,580);}
-function bMdlDO(){const {o}=A.s.modal.data;const dp=document.getElementById("dprt");if(dp)dp.onclick=()=>pdfOM(o);const va=document.getElementById("dva");if(va)va.onclick=()=>{const l=A.s.ord.map(x=>x.id===o.id?{...x,st:ST.APP,dv:today2()}:x);A.save("ord",l);A.set({modal:null});A.toast("Ordre de mission validé ✓","success");};const re=document.getElementById("dre");if(re)re.onclick=()=>{const l=A.s.ord.map(x=>x.id===o.id?{...x,st:ST.REF}:x);A.save("ord",l);A.set({modal:null});A.toast("Ordre de mission refusé","error");};}
+function bMdlDO(){const {o}=A.s.modal.data;const dp=document.getElementById("dprt");if(dp)dp.onclick=()=>pdfOM(o);const va=document.getElementById("dva");if(va)va.onclick=()=>{const l=A.s.ord.map(x=>x.id===o.id?{...x,st:ST.APP,dv:today2()}:x);fusionSave("ord",l);A.set({modal:null});A.toast("Ordre de mission validé ✓","success");};const re=document.getElementById("dre");if(re)re.onclick=()=>{const l=A.s.ord.map(x=>x.id===o.id?{...x,st:ST.REF}:x);fusionSave("ord",l);A.set({modal:null});A.toast("Ordre de mission refusé","error");};}
 function pdfOM(o){const w=window.open("","_blank","width=800,height=700");w.document.write(`<!`+`DOCTYPE html><html><head><meta charset="UTF-8"><title>Ordre de mission</title><style>body{font-family:Georgia,serif;margin:40px;color:#2A2A2A}h1{font-size:20px;text-align:center;border-bottom:2px solid #5C6B3A;padding-bottom:8px;color:#3A4425}h2{font-size:17px;color:#3A4425;text-align:center}.sub{text-align:center;font-size:15px;color:#888;margin-bottom:20px}table{width:100%;border-collapse:collapse;margin:12px 0}td,th{border:1px solid #ccc;padding:8px;font-size:15px}th{background:#EEF2E6;font-weight:700;text-align:left}.sig{display:flex;justify-content:space-between;margin-top:50px}.sig div{width:45%;text-align:center}.ln{border-top:1px solid #555;padding-top:8px;font-size:15px;margin-top:40px}</style></head><body><div style="display:flex;align-items:center;justify-content:center;gap:16px;margin-bottom:6px"><img src="data:image/png;base64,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" style="height:50px;width:auto" alt="MFR"><h1 style="text-align:left;border:none;padding:0;font-size:17px">MFR CFA DU NÉRACAIS<br><span style="font-size:13px;font-weight:400;color:#888">Territoire de l'Albret</span></h1></div><div class="sub">200 Route de Bordeaux • 47230 BARBASTE • 05 53 65 56 06 • mfr.barbaste@mfr.asso.fr</div><h2>ORDRE DE MISSION ${o.as||""}</h2><div class="sub">À compléter et faire signer avant le départ. Un exemplaire à remettre à la direction, l'autre à conserver.</div><table><tr><td><strong>Nom :</strong> ${(o.nm||"").split(" ")[0]}</td><td><strong>Prénom :</strong> ${(o.nm||"").split(" ").slice(1).join(" ")}</td><td><strong>Date d'émission :</strong> ${fD(o.cr)}</td></tr></table><p><strong>Objet :</strong><br>${o.ob}</p><table><tr><td colspan="2"><strong>Date :</strong> ${fD(o.dd)}</td></tr><tr><td><strong>Départ :</strong> ${o.hd}</td><td><strong>Lieu :</strong> ${o.ld}</td></tr><tr><td><strong>Retour :</strong> ${o.hr||"—"}</td><td><strong>Lieu :</strong> ${o.lr||"—"}</td></tr><tr><td colspan="2"><strong>Véhicule personnel :</strong> ${o.ve==="oui"?"☑ Oui  ☐ Non":"☐ Oui  ☑ Non"}</td></tr></table><table><thead><tr><th>Destination</th><th>Jeune (Nom, Prénom, Classe)</th></tr></thead><tbody>${(o.dests||[]).map(d=>`<tr><td>${d.dest||""}</td><td>${d.jeu||""}</td></tr>`).join("")}${Array(Math.max(0,5-(o.dests||[]).length)).fill("<tr><td>&nbsp;</td><td>&nbsp;</td></tr>").join("")}</tbody></table><div class="sig"><div><div class="ln">Date : ${fD(o.dv||"")}<br>Signature de la Directrice :<br><br><strong>P. DAUGE</strong></div></div><div><div class="ln">Nom : ${o.nm}<br>Signature du salarié :</div></div></div></body></html>`);w.document.close();setTimeout(()=>w.print(),600);}
 
 
@@ -2986,7 +3090,7 @@ function bDB(){
     courrierPointsEnfants(u.id, idx);
   };});
   document.querySelectorAll("[data-courrier-enf-dir]").forEach(b=>{b.onclick=()=>{const[mid,ix]=b.dataset.courrierEnfDir.split("|");courrierPointsEnfants(mid,parseInt(ix),true);};});
-  document.querySelectorAll("[data-devis-vu]").forEach(b=>{b.onclick=()=>{const id=b.dataset.devisVu;const l=(A.s.devis||[]).map(d=>d.id===id?{...d,vuAuteur:true}:d);A.save("devis",l);};});
+  document.querySelectorAll("[data-devis-vu]").forEach(b=>{b.onclick=()=>{const id=b.dataset.devisVu;const l=(A.s.devis||[]).map(d=>d.id===id?{...d,vuAuteur:true}:d);fusionSave("devis",l);};});
   document.querySelectorAll("[data-nav]").forEach(b=>b.onclick=()=>A.set({vue:b.dataset.nav,modal:null}));
   const bsig=document.getElementById("btn-signaler");
   if(bsig) bsig.onclick=()=>A.set({modal:{ty:"signalement",data:{}}});
@@ -3263,8 +3367,7 @@ function bMdlClassFiliere(){
   document.querySelectorAll("[data-class-fil]").forEach(b=>{
     b.onclick=()=>{
       const filiere=b.dataset.classFil;
-      const l=A.s.eq.map(m=>m.id===mb.id?{...m,filiere}:m);
-      A.s.eq=l;K.s("eq",l);
+      majMembre(mb.id, m=>({...m, filiere})); // assignation de filière désormais synchronisée
       A.s._classIdx=(A.s._classIdx||0)+1;
       const next=A.s._classIdx;
       if(next>=queue.length){
@@ -6559,7 +6662,7 @@ function bBUDGET(){
         const rep=prompt("Motif du refus (obligatoire) :");
         if(!rep) return;
         const list=(A.s.devis||[]).map(d=>d.id!==id?d:{...d,st,reponse:rep,dateValidation:today2(),heureValidation:heure,validePar});
-        A.save("devis",list);
+        fusionSave("devis",list);
         A.toast("✗ Devis refusé","error");
         return;
       }
@@ -6575,14 +6678,14 @@ function bBUDGET(){
         const dd=(A.s.devis||[]).find(x=>x.id===id);
         const etaitPaye=dd&&dd.st===ST_BUD.PAY;
         if(!confirm(etaitPaye?"Annuler ce devis DÉJÀ PAYÉ ?\nÀ n'utiliser qu'en cas d'erreur — vérifiez avec la comptabilité.":"Annuler ce devis ? Le budget engagé sera libéré.")) return;
-        A.save("devis",(A.s.devis||[]).map(d=>d.id!==id?d:{...d,st:ST_BUD.ANN,dateValidation:today2(),validePar}));
+        fusionSave("devis",(A.s.devis||[]).map(d=>d.id!==id?d:{...d,st:ST_BUD.ANN,dateValidation:today2(),validePar}));
         A.toast("Devis annulé · budget libéré","warn");
         return;
       }
 
       // Accepter
       const list=(A.s.devis||[]).map(d=>d.id!==id?d:{...d,st,dateValidation:today2(),heureValidation:heure,validePar});
-      A.save("devis",list);
+      fusionSave("devis",list);
       A.toast(`✓ Devis accepté — horodaté ${today2()} à ${heure}`,"success");
     };
   });
@@ -6682,7 +6785,7 @@ function bMdlNDevis(){
       entityId,objet:ob,poste:post,montant:mt,fournisseur:fourn,datePrevue:dt,
       commentaire:co,pj,st:ST_BUD.ATT,
       mid:mb.id,nm:`${mb.nom} ${mb.pr}`,sv:mb.sv};
-    A.save("devis",[...(A.s.devis||[]),devis]);
+    fusionSave("devis",[...(A.s.devis||[]),devis]);
     A.set({modal:null});
     A.toast("Devis soumis ✓ — Benoît BOURSINHAC va le traiter","success");
   };
@@ -6827,7 +6930,7 @@ function bMdlPaiementDevis(){
         heureP:heure
       };
     });
-    A.save("devis",list);
+    fusionSave("devis",list);
     A.set({modal:null});
     A.toast(`💳 Paiement enregistré — ${mode} le ${fD(dt)} par ${validePar}`,"success");
   };
@@ -6953,7 +7056,7 @@ function bFR(){
         const hist=[...(f.historique||[]),{date:today2(),user,action:actionLabel}];
         return{...f,st,reponse:rep||"",dateValidation:today2(),historique:hist};
       });
-      A.save("fr",list);
+      fusionSave("fr",list);
       const msgs={"Validée Direction":"✓ Fiche validée — en attente transmission comptabilité",
         "Refusée":"✗ Fiche refusée","Transmise Comptabilité":"📨 Transmis à Sandrine GRODECOEUR et Gabriel VICH ✓"};
       A.toast(msgs[st]||"Mis à jour",st==="Refusée"||st===ST.REF?"error":"success");
@@ -6969,7 +7072,7 @@ Sandrine GRODECOEUR sera notifiée.`))return;
       const user=A.s.user?`${A.s.user.pr} ${A.s.user.nom}`:"Comptabilité";
       const hist=[...(f.historique||[]),{date:today2(),user,action:`Paiement de ${calcTotalFiche(f).toFixed(2)} € effectué`}];
       const list=(A.s.fr||[]).map(x=>x.id===id?{...x,st:"Payée",datePaiement:today2(),reponse:`Paiement effectué le ${fD(today2())} — mis en paiement par ${user}`,historique:hist}:x);
-      A.save("fr",list);
+      fusionSave("fr",list);
       A.toast(`✅ Paiement de ${calcTotalFiche(f).toFixed(2)} € enregistré — ${f.nm} notifié(e) ✓`,"success");
     };
   });
@@ -6982,7 +7085,7 @@ Sandrine GRODECOEUR sera notifiée.`))return;
       const user=nomValidateur();
       const hist=[...(f.historique||[]),{date:today2(),user,action:"Demande archivée"}];
       const list=(A.s.fr||[]).map(x=>x.id===id?{...x,st:"Archivée",historique:hist}:x);
-      A.save("fr",list);A.toast("Fiche archivée 📦","success");
+      fusionSave("fr",list);A.toast("Fiche archivée 📦","success");
     };
   });
   // Filtres direction
@@ -6992,7 +7095,7 @@ Sandrine GRODECOEUR sera notifiée.`))return;
   const bbd=document.getElementById("btn-brouillon-fr");
   if(bbd)bbd.onclick=()=>A.set({modal:{ty:"nf",data:{brouillon:true}}});
   document.querySelectorAll("[data-ann-fr]").forEach(b=>{
-    b.onclick=()=>{const list=(A.s.fr||[]).map(f=>f.id===b.dataset.annFr?{...f,st:ST.ANN}:f);A.save("fr",list);A.toast("Annulée","warn");};
+    b.onclick=()=>{const list=(A.s.fr||[]).map(f=>f.id===b.dataset.annFr?{...f,st:ST.ANN}:f);fusionSave("fr",list);A.toast("Annulée","warn");};
   });
 }
 
@@ -7230,7 +7333,7 @@ Conseils :
       objet:ob,date:dt,lignesKm:[...lignesKm],lignesFrais:[...lignesFrais],pj:[...pj],
       commentaire:document.getElementById("fr-co")?.value||"",total:0,tauxKm:TAUX_KM,
       historique:[{date:today2(),user:`${mb.nom} ${mb.pr}`,action:"Brouillon créé"}]};
-    A.save("fr",[...(A.s.fr||[]),fiche]);A.set({modal:null});
+    fusionSave("fr",[...(A.s.fr||[]),fiche]);A.set({modal:null});
     A.toast("Brouillon sauvegardé 📝","success");
   };
   document.getElementById("fr-submit").onclick=()=>{
@@ -7255,7 +7358,7 @@ Conseils :
     const now=new Date();const horodatage=`${today2()} ${String(now.getHours()).padStart(2,"0")}:${String(now.getMinutes()).padStart(2,"0")}:${String(now.getSeconds()).padStart(2,"0")}`;const fiche={id:uid(),cr:today2(),horodatage,st:"En attente Direction",mid:mb.id,nm:`${mb.nom} ${mb.pr}`,sv:mb.sv,em:mb.em||"",
       objet:ob,date:dt,omId,lignesKm,lignesFrais,pj,commentaire:co,total,tauxKm:TAUX_KM,
       historique:[{date:today2(),user:`${mb.nom} ${mb.pr}`,action:"Demande soumise à la direction"}]};
-    A.save("fr",[...(A.s.fr||[]),fiche]);
+    fusionSave("fr",[...(A.s.fr||[]),fiche]);
     A.set({modal:null});
     A.toast("Fiche soumise ✓ — en attente de validation direction");
   };
@@ -7313,8 +7416,8 @@ function bMdlDF(){
   const {f}=A.s.modal.data;
   document.querySelectorAll("[data-preview]").forEach(b=>{b.onclick=()=>{const p=f.pj[parseInt(b.dataset.preview)];if(p){const w=window.open();w.document.write(`<img src="${p.data}" style="max-width:100%;max-height:100vh">`);w.document.close();}};});
   const dp=document.getElementById("df-pdf");if(dp)dp.onclick=()=>pdfFrais(f);
-  const dv=document.getElementById("df-val");if(dv)dv.onclick=()=>{const l=(A.s.fr||[]).map(x=>x.id===f.id?{...x,st:ST.APP,dateValidation:today2()}:x);A.save("fr",l);A.set({modal:null});A.toast("Fiche approuvée ✓","success");};
-  const dr=document.getElementById("df-ref");if(dr)dr.onclick=()=>{const rep=prompt("Motif du refus :")||"";const l=(A.s.fr||[]).map(x=>x.id===f.id?{...x,st:ST.REF,reponse:rep}:x);A.save("fr",l);A.set({modal:null});A.toast("Fiche refusée","error");};
+  const dv=document.getElementById("df-val");if(dv)dv.onclick=()=>{const l=(A.s.fr||[]).map(x=>x.id===f.id?{...x,st:ST.APP,dateValidation:today2()}:x);fusionSave("fr",l);A.set({modal:null});A.toast("Fiche approuvée ✓","success");};
+  const dr=document.getElementById("df-ref");if(dr)dr.onclick=()=>{const rep=prompt("Motif du refus :")||"";const l=(A.s.fr||[]).map(x=>x.id===f.id?{...x,st:ST.REF,reponse:rep}:x);fusionSave("fr",l);A.set({modal:null});A.toast("Fiche refusée","error");};
 }
 
 
@@ -8994,7 +9097,7 @@ function bHR(){
         hd,hf,ht,hr:ht,dep:0,rc:0,mo:"",
         st:ST.APP,cr:today2(),lun:hLun,conf:true,svcMidi:false,svcSoir:false,veillee:false};
       const l=[...A.s.heu.filter(x=>!(x.mid===mb.id&&x.dt===ds)),e];
-      A.save("heu",l);A.toast("Journée confirmée ✓","success");
+      fusionSave("heu",l,_clefHeu);A.toast("Journée confirmée ✓","success");
     };
   });
 
@@ -9013,7 +9116,7 @@ function bHR(){
           st:ST.APP,cr:today2(),lun:hLun,conf:true,svcMidi:false,svcSoir:false,veillee:false};
         newH=[...newH.filter(x=>!(x.mid===mb.id&&x.dt===ds)),e];
       });
-      A.save("heu",newH);A.toast("Semaine confirmée ✓","success");
+      fusionSave("heu",newH,_clefHeu);A.toast("Semaine confirmée ✓","success");
     };
   }
 
@@ -9032,7 +9135,7 @@ function bHR(){
         const updated={...existing,[stype==="veillee"?"veillee":stype==="svc_midi"?"svcMidi":"svcSoir"]:true};
         if(cr.remplace){updated.hd="13:30";updated.hf="21:00";updated.hr=cr.duree;updated.ht=ht;}
         const l=[...A.s.heu.filter(x=>!(x.mid===mb.id&&x.dt===ds)),updated];
-        A.save("heu",l);
+        fusionSave("heu",l,_clefHeu);
       } else {
         
         const hd=cr.remplace?"13:30":(jT?jT[0]||"":"08:00");
@@ -9042,7 +9145,7 @@ function bHR(){
           st:ST.APP,cr:today2(),lun:hLun,conf:true,
           svcMidi:stype==="svc_midi",svcSoir:stype==="svc_soir",veillee:cr.remplace};
         const l=[...A.s.heu.filter(x=>!(x.mid===mb.id&&x.dt===ds)),e];
-        A.save("heu",l);
+        fusionSave("heu",l,_clefHeu);
       }
       A.toast(`${cr.emoji} ${cr.label} enregistré ✓`,"success");
     };
@@ -9053,7 +9156,7 @@ function bHR(){
     b.onclick=()=>{
       const id=b.dataset.addSvc,field=b.dataset.addType;
       const l=A.s.heu.map(x=>x.id===id?{...x,[field]:true}:x);
-      A.save("heu",l);A.toast("Service ajouté ✓","success");
+      fusionSave("heu",l,_clefHeu);A.toast("Service ajouté ✓","success");
     };
   });
 
@@ -9062,7 +9165,7 @@ function bHR(){
     b.onclick=()=>{
       const id=b.dataset.rmSvc,field=b.dataset.rmType;
       const l=A.s.heu.map(x=>x.id===id?{...x,[field]:false}:x);
-      A.save("heu",l);A.toast("Service retiré","warn");
+      fusionSave("heu",l,_clefHeu);A.toast("Service retiré","warn");
     };
   });
 
@@ -9079,7 +9182,7 @@ function bHR(){
 
   
   document.querySelectorAll("[data-anh]").forEach(b=>{
-    b.onclick=()=>{if(!confirm("Corriger cette journée ? La saisie sera effacée pour que vous puissiez la refaire correctement."))return;const l=A.s.heu.filter(h=>h.id!==b.dataset.anh);A.save("heu",l);A.toast("Saisie effacée — vous pouvez la refaire","warn");};
+    b.onclick=()=>{if(!confirm("Corriger cette journée ? La saisie sera effacée pour que vous puissiez la refaire correctement."))return;supprimerDe("heu",x=>x.id===b.dataset.anh);A.toast("Saisie effacée — vous pouvez la refaire","warn");};
   });
 
   
@@ -9095,9 +9198,8 @@ function bHR(){
         netH += estDim ? heuresReelles(x)*1.5 : (heuresReelles(x)-htj);   // dimanche majoré ×1,5 ; sinon écart net (annualisation)
         return{...x,st:ST.APP,valPar:nomValidateur(),dateVal:today2()};
       });
-      const neq=A.s.eq.map(m=>m.id===mid?{...m,ra:(m.ra||0)+netH/7}:m);
-      K.s("eq",neq);A.s.eq=neq;
-      A.save("heu",l);
+      majMembre(mid, m=>({...m, ra:(m.ra||0)+netH/7})); // solde annuel : incrément synchronisé sur la version la plus fraîche
+      fusionSave("heu",l,_clefHeu);
       A.toast(netH>0?`Semaine validée · +${fH(netH)} au solde ✓`:(netH<0?`Semaine validée · ${fH(netH)} au solde`:"Semaine validée ✓"),"success");
     };
   });
@@ -9105,7 +9207,7 @@ function bHR(){
     b.onclick=()=>{
       const[mid,lun]=b.dataset.refSem.split("_");
       const l=A.s.heu.map(x=>x.mid===mid&&x.lun===lun&&x.st===ST.ATT&&x.dep>0?{...x,st:ST.REF,valPar:nomValidateur(),dateVal:today2()}:x);
-      A.save("heu",l);A.toast("Dépassements refusés","error");
+      fusionSave("heu",l,_clefHeu);A.toast("Dépassements refusés","error");
     };
   });
 }
@@ -9200,7 +9302,7 @@ function bMdlDP(){
       st:(!sansHoraire&&(isDim||Math.abs(r-ht)>0.01))?ST.ATT:ST.APP,cr:today2(),lun:hLun,
       svcMidi:false,svcSoir:false,veillee:false};
     const l=[...A.s.heu.filter(x=>!(x.mid===mb.id&&x.dt===ds)),e];
-    A.save("heu",l);A.set({modal:null});
+    fusionSave("heu",l,_clefHeu);A.set({modal:null});
     if(dep>0) A.toast("Déclaration envoyée ✓ — dépassement en attente de validation");
     else A.toast("Horaires enregistrés ✓","success");
   };
