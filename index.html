@@ -464,7 +464,7 @@ const K={
 //  FIREBASE — Synchronisation temps réel multi-postes
 // ══════════════════════════════════════════════════════════════════
 // Configuration du projet MFR-Neracais-RH
-const APP_VERSION="v181";
+const APP_VERSION="v182";
 const firebaseConfig = {
   apiKey: "AIzaSyAJNsp-EY6DkT8AWa0824HuZh2Wu2Frce4",
   authDomain: "gestion-rh-mfr-du-neracais.firebaseapp.com",
@@ -8890,6 +8890,7 @@ function rHRInner(){
         else if(absJ.matin&&!absJ.aprem){ hT=cH(jT[2]||"",jT[3]||""); noteAbs="Matin : "+absJ.motif+" (validé)"; }
       }
       const isPast=ds<=today2();
+        const peutEnregistrer=isPast||jk==="sam"||jk==="dim"; // samedi/dimanche : saisissables dans toute la semaine affichée
       const isDim=new Date(ds+"T12:00:00").getDay()===0;
 
       
@@ -8908,7 +8909,7 @@ function rHRInner(){
       if((jk==="sam"||jk==="dim") && !jT && !dc){
         h+=`<div style="padding:10px 14px;background:#F5F1E8;border-radius:10px;margin-bottom:7px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
           <span style="font-size:14px;color:#999">${JL[jk]} ${fD(ds)} — <em>Week-end (non travaillé)</em></span>
-          ${isPast?`<button class="btn bl bsm" style="font-size:12px;color:#5C6B3A" data-dpj="${jk}" data-dpd="${ds}">＋ J'ai travaillé exceptionnellement</button>`:""}
+          ${peutEnregistrer?`<button class="btn bp bsm" style="font-size:12px" data-dpj="${jk}" data-dpd="${ds}">＋ Saisir mes heures</button>`:""}
         </div>`;
         return;
       }
@@ -8917,7 +8918,7 @@ function rHRInner(){
         // mais saisie possible en cas de travail exceptionnel.
         h+=`<div style="padding:10px 14px;background:#F8F6F0;border-radius:10px;margin-bottom:7px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
           <span style="font-size:14px;color:#999">${JL[jk]} ${fD(ds)} — <em>Non travaillé</em></span>
-          ${isPast?`<button class="btn bl bsm" style="font-size:12px;color:#5C6B3A" data-dpj="${jk}" data-dpd="${ds}">＋ J'ai travaillé exceptionnellement</button>`:""}
+          ${peutEnregistrer?`<button class="btn bp bsm" style="font-size:12px" data-dpj="${jk}" data-dpd="${ds}">＋ Saisir mes heures</button>`:""}
         </div>`;
         return;
       }
@@ -8967,10 +8968,10 @@ function rHRInner(){
 
           <!-- Boutons d'action -->
           <div style="display:flex;flex-direction:column;gap:5px;align-items:flex-end">
-            ${isPast&&!dc&&sansHoraire&&!isDim?`
+            ${peutEnregistrer&&!dc&&sansHoraire&&!isDim?`
               <button class="btn bp bsm" data-dpj="${jk}" data-dpd="${ds}">✏️ Saisir mes heures</button>
             `:""}
-            ${isPast&&!dc&&(jT||isDim)&&!sansHoraire?`
+            ${peutEnregistrer&&!dc&&(jT||isDim)&&!sansHoraire?`
               <div style="display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end">
                 <button class="btn bs bsm" data-conf="${jk}" data-cds="${ds}">✓ Conforme</button>
                 <button class="btn bw bsm" data-dpj="${jk}" data-dpd="${ds}">+ Heures sup.</button>
