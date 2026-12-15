@@ -464,7 +464,7 @@ const K={
 //  FIREBASE — Synchronisation temps réel multi-postes
 // ══════════════════════════════════════════════════════════════════
 // Configuration du projet MFR-Neracais-RH
-const APP_VERSION="v182";
+const APP_VERSION="v184";
 const firebaseConfig = {
   apiKey: "AIzaSyAJNsp-EY6DkT8AWa0824HuZh2Wu2Frce4",
   authDomain: "gestion-rh-mfr-du-neracais.firebaseapp.com",
@@ -618,6 +618,10 @@ async function fusionSave(key, nouvelleListe, clefFn){
   K.s(key,arr); A.set({[key]:arr}); // MàJ locale + affichage immédiats
   if(!(fbReady && fbDB && FB_COLLECTIONS.includes(key))) return arr;
   const ref=window._fs.doc(fbDB,"mfr-rh",key);
+  // Frais/devis : externaliser les pièces jointes et ne synchroniser que des références
+  // (sinon le document dépasse la limite de 1 Mo de Firestore et plus rien ne s'enregistre).
+  let aSync=arr;
+  if(key==="fr"||key==="devis"){ try{ aSync=await dehydratePJ(arr); }catch(e){ console.error("dehydratePJ "+key,e); aSync=arr; } }
   try{
     fbSyncEnCours[key]=true;
     let res=null;
@@ -626,20 +630,24 @@ async function fusionSave(key, nouvelleListe, clefFn){
         const snap=await tx.get(ref);
         let distant=[]; try{ distant=(snap.exists()&&snap.data().data)?JSON.parse(snap.data().data):[]; }catch(e){}
         if(!Array.isArray(distant)) distant=[];
-        res=_fusionParClef(arr, distant, clefFn);
+        res=_fusionParClef(aSync, distant, clefFn);
         tx.set(ref,{data:JSON.stringify(res),maj:new Date().toISOString()});
       });
     } else {
       const snap=await window._fs.getDoc(ref);
       let distant=[]; try{ distant=(snap.exists()&&snap.data().data)?JSON.parse(snap.data().data):[]; }catch(e){}
       if(!Array.isArray(distant)) distant=[];
-      res=_fusionParClef(arr, distant, clefFn);
+      res=_fusionParClef(aSync, distant, clefFn);
       await window._fs.setDoc(ref,{data:JSON.stringify(res),maj:new Date().toISOString()});
     }
-    if(res){ K.s(key,res); A.set({[key]:res}); }
+    if(res){
+      let display=res;
+      if(key==="fr"||key==="devis"){ try{ display=await hydratePJList(res); }catch(e){ display=res; } }
+      K.s(key,display); A.set({[key]:display});
+    }
     setTimeout(()=>{ fbSyncEnCours[key]=false; },800);
     return res;
-  }catch(e){ console.error("fusionSave "+key,e); fbSyncEnCours[key]=false; try{ await fbSave(key,arr); }catch(_){} return arr; }
+  }catch(e){ console.error("fusionSave "+key,e); fbSyncEnCours[key]=false; try{ await fbSave(key,aSync); }catch(_){} return arr; }
 }
 
 // Mise à jour synchronisée d'UN SEUL membre (ex. solde annuel après validation d'une semaine) :
@@ -686,6 +694,82 @@ async function fbLoadDoc(id){
   if(!fbReady||!fbDB) return null;
   try{ const snap=await window._fs.getDoc(window._fs.doc(fbDB,"mfr-rh",id)); return snap.exists()?JSON.parse(snap.data().data):null; }
   catch(e){ console.error("Erreur chargement "+id,e); return null; }
+}
+
+// ══ PIÈCES JOINTES EXTERNALISÉES (frais & devis) ══════════════════════════════
+// Un document Firestore est limité à 1 Mo. Les justificatifs (photos/PDF) sont donc
+// stockés chacun dans leur PROPRE document (pj_<ref>), et la liste synchronisée ne
+// contient que des références légères. Mécanique identique à celle des procédures.
+window._pjCache = window._pjCache || {};
+window._pjSync  = window._pjSync  || {};
+function _estImagePJ(t){ return t && t.indexOf("image/")===0; }
+function compresserDataUrl(dataUrl, type){
+  return new Promise(res=>{
+    try{
+      if(!_estImagePJ(type) || !dataUrl || dataUrl.length <= PJ_MAX_CHARS){ res(dataUrl); return; }
+      const img=new Image();
+      img.onload=()=>{
+        try{
+          let w=img.width,h=img.height; const sc=Math.min(1,1600/Math.max(w,h));
+          w=Math.max(1,Math.round(w*sc)); h=Math.max(1,Math.round(h*sc));
+          const c=document.createElement("canvas"); c.width=w; c.height=h;
+          c.getContext("2d").drawImage(img,0,0,w,h);
+          let q=0.7, out=c.toDataURL("image/jpeg",q);
+          while(out.length>PJ_MAX_CHARS && q>0.4){ q-=0.1; out=c.toDataURL("image/jpeg",q); }
+          res(out);
+        }catch(e){ res(dataUrl); }
+      };
+      img.onerror=()=>res(dataUrl);
+      img.src=dataUrl;
+    }catch(e){ res(dataUrl); }
+  });
+}
+// Externalise les PJ d'une liste (frais/devis) → renvoie une copie "métadonnées seules" à synchroniser
+async function dehydratePJ(arr){
+  const out=[];
+  for(const item of (arr||[])){
+    if(!item || !Array.isArray(item.pj) || !item.pj.length){ out.push(item); continue; }
+    const metaPj=[];
+    for(const f of item.pj){
+      if(f && f.data && !f.ref){
+        // Pièce jamais externalisée (nouvel ajout ou donnée héritée inline) → créer son document
+        const ref=uid();
+        let data=f.data;
+        if(_estImagePJ(f.type) && data.length>PJ_MAX_CHARS){ data=await compresserDataUrl(data,f.type); }
+        const ok=await fbSaveDoc("pj_"+ref,{name:f.name,type:f.type,data});
+        if(ok){ f.ref=ref; window._pjCache[ref]=f.data; metaPj.push({name:f.name,type:f.type,size:f.size,ref}); }
+        else { metaPj.push({name:f.name,type:f.type,size:f.size,data:f.data}); } // repli inline si échec réseau
+      } else if(f && f.ref){ // déjà externalisée → métadonnées seules
+        metaPj.push({name:f.name,type:f.type,size:f.size,ref:f.ref});
+      }
+    }
+    out.push({...item, pj:metaPj});
+  }
+  return out;
+}
+// Recharge les données des PJ d'une liste (frais/devis) pour l'affichage
+async function hydratePJList(arr){
+  const out=[];
+  for(const item of (arr||[])){
+    if(!item || !Array.isArray(item.pj) || !item.pj.length){ out.push(item); continue; }
+    const fullPj=[];
+    for(const f of item.pj){
+      if(f && f.data){ fullPj.push(f); }
+      else if(f && f.ref){
+        let data=window._pjCache[f.ref];
+        if(data===undefined){ const d=await fbLoadDoc("pj_"+f.ref); data=(d&&d.data)?d.data:null; window._pjCache[f.ref]=data; }
+        fullPj.push(data?{...f,data}:f);
+      } else if(f){ fullPj.push(f); }
+    }
+    out.push({...item, pj:fullPj});
+  }
+  return out;
+}
+// Hydrate en place une collection (appelée après réception d'un snapshot frais/devis)
+async function hydrateColPJ(key){
+  const list=A.s[key]||[]; if(!list.some(it=>it&&Array.isArray(it.pj)&&it.pj.some(f=>f&&!f.data&&f.ref))) return;
+  const full=await hydratePJList(list);
+  A.s[key]=full; K.s(key,full); if(typeof A.r==="function") A.r();
 }
 async function hydrateProcPJ(){
   const list=A.s.procedures||[]; let changed=false; const out=[];
@@ -770,6 +854,7 @@ function fbActiverSync(){
           // Les horaires modifiés doivent être recompilés après synchro
           if(key==="horaires" && typeof rebuildHOR==="function") rebuildHOR();
           if(key==="procedures") { setTimeout(()=>hydrateProcPJ(),0); }
+          if(key==="fr"||key==="devis") { setTimeout(()=>hydrateColPJ(key),0); }
           if(key==="formations" && typeof reconcileFormAbs==="function") reconcileFormAbs();
           // Réécrire en base uniquement si une réaffectation a eu lieu
           if(_migr3) A.save(key, data);
@@ -8762,6 +8847,12 @@ function blocCumulAnnee(mid){
 }
 
 function objectifAnnuel(m){ const q=(m&&Array.isArray(m.ttHist)&&m.ttHist.length)?ttQuotEnVigueur(m.ttHist):((m&&m.quotite!=null&&!isNaN(m.quotite))?m.quotite:100); return 1599*q/100; }
+// Suivi lisible des heures : cumuls "à ce jour" et "par mois"
+function _joursEntrePer(d1,d2){ const out=[]; if(!d1||!d2||d1>d2) return out; let c=new Date(d1+"T12:00:00"); const fin=new Date(d2+"T12:00:00"); let g=0; while(c<=fin && g<1300){ out.push(c.toISOString().split("T")[0]); c.setDate(c.getDate()+1); g++; } return out; }
+function _estJourFormation(mid,ds){ return (A.s.abs||[]).some(a=>a&&a.mid===mid&&a.ty==="Formation"&&ds>=a.dd&&ds<=(a.df||a.dd)); }
+function cumulTheoDu(mid,depuis,jusqu){ let s=0; for(const ds of _joursEntrePer(depuis,jusqu)){ const dow=new Date(ds+"T12:00:00").getDay(); if(dow===0) continue; const jk=JK[dow-1]; if(!jk) continue; s += _estJourFormation(mid,ds)? heuresTheoJour(mid,ds) : theoJourDu(mid,jk,ds); } return s; }
+function cumulReelPeriode(mid,depuis,jusqu){ return (A.s.heu||[]).filter(x=>x&&x.mid===mid&&x.dt>=depuis&&x.dt<=jusqu).reduce((s,x)=>s+heureCompteeAn(x),0); }
+function _finDuMois(ds){ const d=new Date(ds+"T12:00:00"); return new Date(d.getFullYear(),d.getMonth()+1,0).toISOString().split("T")[0]; }
 function heureCompteeAn(x){ const base=heuresReelles(x); const estDim=new Date((x.dt||"")+"T12:00:00").getDay()===0; return estDim?base*1.5:base; }
 function cumulAnnuelReel(mid){
   const debut=debutPeriodeRef(), auj=today2();
@@ -8855,15 +8946,54 @@ function rHRInner(){
     
     // Balance ANNUELLE (annualisation 1599 h × quotité) — remplace le théorique hebdomadaire
     const _objAn=objectifAnnuel(mb), _realAn=cumulAnnuelReel(mb.id), _resteAn=_objAn-_realAn;
-    h+=`<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:8px">
-      <div class="sc"><div class="lbl">Réalisé (année)</div><div class="val" style="color:#1A6B9A;font-size:18px">${fH(_realAn)}</div></div>
-      <div class="sc"><div class="lbl">Objectif annuel</div><div class="val" style="color:#5C6B3A;font-size:18px">${fH(_objAn)}</div></div>
-      <div class="sc"><div class="lbl">${_resteAn>=0?"Reste à faire":"Dépassement"}</div><div class="val" style="color:${_resteAn>=0?'#8A6D3B':'#2E7D52'};font-size:18px">${_resteAn>=0?'':'+'}${fH(Math.abs(_resteAn))}</div></div>
+    const _debutAn=debutPeriodeRef(), _ajd=today2();
+    const _duAJour=cumulTheoDu(mb.id,_debutAn,_ajd);
+    const _ecart=_realAn-_duAJour;
+    const _aJour=Math.abs(_ecart)<1;
+    const _ecCoul=_aJour||_ecart>=0?"#2E7D52":"#C0781A";
+    const _ecTxt=_aJour?"✓ À jour":(_ecart>=0?`🟢 ${fH(_ecart)} d'avance`:`🟠 ${fH(Math.abs(_ecart))} de retard`);
+    const _pct=_objAn>0?Math.min(100,Math.round(_realAn/_objAn*100)):0;
+    const _mDeb=_ajd.slice(0,8)+"01", _mFin=_finDuMois(_ajd);
+    const _reelMois=cumulReelPeriode(mb.id,_mDeb,_ajd), _duMois=cumulTheoDu(mb.id,_mDeb,_ajd);
+    const _nomMois=new Date(_ajd+"T12:00:00").toLocaleDateString("fr-FR",{month:"long",year:"numeric"});
+    const _heuAn=(A.s.heu||[]).filter(x=>x&&x.mid===mb.id&&x.dt>=_debutAn&&x.dt<=_ajd);
+    const _nAttSem=(A.s.heu||[]).filter(x=>x&&x.mid===mb.id&&x.lun===hLun&&x.st===ST.ATT).length;
+    // Récap des semaines du mois courant
+    let _recapSem=[]; let _cs=getLun(_mDeb);
+    for(let _k=0;_k<6;_k++){ const _sd=_cs, _sf=getDJ(_cs,"dim"); if(_sd>_mFin) break;
+      const _hs=(A.s.heu||[]).filter(x=>x&&x.mid===mb.id&&x.dt>=_sd&&x.dt<=_sf);
+      const _tot=_hs.reduce((s,x)=>s+heuresReelles(x),0); const _att=_hs.filter(x=>x.st===ST.ATT).length;
+      _recapSem.push({sd:_sd,sf:_sf,tot:_tot,att:_att,fut:_sd>_ajd,cour:(_ajd>=_sd&&_ajd<=_sf)});
+      const _n=new Date(_cs+"T12:00:00"); _n.setDate(_n.getDate()+7); _cs=_n.toISOString().split("T")[0];
+    }
+    h+=`
+    <div style="background:linear-gradient(135deg,#F3F6ED,#FBFAF4);border:1.5px solid #CBD9B4;border-radius:14px;padding:15px 17px;margin-bottom:11px">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:11px">
+        <div style="font-size:15px;font-weight:800;color:#3A4425">📊 Où j'en suis à ce jour</div>
+        <div style="font-size:15px;font-weight:800;color:${_ecCoul}">${_ecTxt}</div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div class="sc"><div class="lbl">Heures réalisées</div><div class="val" style="color:#1A6B9A;font-size:19px">${fH(_realAn)}</div><div style="font-size:11px;color:#999">depuis le 1er sept.</div></div>
+        <div class="sc"><div class="lbl">Attendues à ce jour</div><div class="val" style="color:#5C6B3A;font-size:19px">${fH(_duAJour)}</div><div style="font-size:11px;color:#999">selon votre planning</div></div>
+      </div>
+      <div style="margin-top:11px">
+        <div style="height:9px;background:#E6E0CC;border-radius:6px;overflow:hidden"><div style="height:100%;width:${_pct}%;background:#7A9A4A"></div></div>
+        <div style="font-size:12px;color:#777;margin-top:5px">Objectif annuel : <strong>${fH(_realAn)}</strong> / ${fH(_objAn)} (${_pct}%)${_resteAn>0?` · reste ${fH(_resteAn)}`:` · dépassement +${fH(Math.abs(_resteAn))}`}</div>
+      </div>
+      ${_ecart<-1?`<div style="font-size:11.5px;color:#8A7A50;margin-top:9px;background:#FBF6E8;border-radius:7px;padding:7px 10px">ℹ️ « Attendues » = vos heures de planning depuis le 1er sept., absences déduites. Un écart peut aussi venir de <strong>journées pas encore saisies</strong> : pensez à compléter vos heures.</div>`:""}
     </div>
-    <div style="display:grid;grid-template-columns:repeat(${canSvcSpecial?2:1},1fr);gap:8px;margin-bottom:14px">
-      <div class="sc"><div class="lbl">Déclaré cette semaine</div><div class="val" style="color:#1A6B9A;font-size:16px">${fH(totalReel)}</div></div>
-      ${canSvcSpecial?`<div class="sc"><div class="lbl">Services spéciaux</div><div class="val" style="color:#6A2A8A;font-size:16px">${fH(totalSvc)}h</div></div>`:""}
-    </div>`;
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:11px">
+      <div class="sc" style="text-align:left;padding:12px 14px"><div class="lbl" style="text-transform:capitalize">📅 ${_nomMois}</div><div style="font-size:15px;margin-top:4px"><strong style="color:#1A6B9A">${fH(_reelMois)}</strong> <span style="color:#999;font-size:13px">/ ${fH(_duMois)} attendues</span></div></div>
+      <div class="sc" style="text-align:left;padding:12px 14px"><div class="lbl">Cette semaine</div><div style="font-size:15px;margin-top:4px"><strong style="color:#1A6B9A">${fH(totalReel)}</strong> déclarées</div>${_nAttSem>0?`<div style="font-size:12px;color:#C0781A;margin-top:3px">⏳ ${_nAttSem} en attente de validation</div>`:`<div style="font-size:12px;color:#2E7D52;margin-top:3px">✓ rien en attente</div>`}</div>
+    </div>
+    ${_recapSem.length?`<div style="background:#fff;border:1px solid #E3DEC9;border-radius:12px;padding:12px 14px;margin-bottom:12px">
+      <div style="font-size:13px;font-weight:700;color:#3A4425;margin-bottom:8px;text-transform:capitalize">🗓 Détail de ${_nomMois}, par semaine</div>
+      ${_recapSem.map(w=>`<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid #F0ECE0;${w.cour?'background:#F7F9F1;border-radius:6px;padding:6px 8px;':''}">
+        <span style="font-size:13px;color:${w.fut?'#BBB':'#444'}">Semaine du ${fD(w.sd)}${w.cour?' <span style=\"color:#7A9A4A;font-weight:700\">(en cours)</span>':''}</span>
+        <span style="font-size:13px;font-weight:700;color:${w.fut?'#CCC':'#1A6B9A'}">${w.fut?'—':fH(w.tot)}${w.att>0?` <span style=\"color:#C0781A;font-weight:600;font-size:12px\">· ⏳${w.att}</span>`:''}</span>
+      </div>`).join("")}
+    </div>`:""}
+    ${canSvcSpecial?`<div class="sc" style="margin-bottom:12px"><div class="lbl">Services spéciaux (semaine)</div><div class="val" style="color:#6A2A8A;font-size:16px">${fH(totalSvc)}h</div></div>`:""}`;
 
     
     if(canSvcSpecial){
