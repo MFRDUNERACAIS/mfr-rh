@@ -464,7 +464,7 @@ const K={
 //  FIREBASE — Synchronisation temps réel multi-postes
 // ══════════════════════════════════════════════════════════════════
 // Configuration du projet MFR-Neracais-RH
-const APP_VERSION="v184";
+const APP_VERSION="v185";
 const firebaseConfig = {
   apiKey: "AIzaSyAJNsp-EY6DkT8AWa0824HuZh2Wu2Frce4",
   authDomain: "gestion-rh-mfr-du-neracais.firebaseapp.com",
@@ -8462,7 +8462,7 @@ function bLogin(){
   document.getElementById("bd").onclick=()=>{
     document.getElementById("lc").innerHTML=`${fld("Votre identité",sel("who",ADM.map(a=>{const m=eq.find(e=>e.id===a.id);return{v:a.id,l:m?`${m.pr} ${m.nom}`:a.id}}),"","-- Choisir --"))}${fld("Mot de passe",`<div style="position:relative"><input type="password" id="pwd" placeholder="••••••••" style="padding-right:40px;width:100%"><button type="button" onclick="const i=document.getElementById('pwd');i.type=i.type==='password'?'text':'password';this.textContent=i.type==='password'?'👁':'🙈'" style="position:absolute;right:8px;top:50%;transform:translateY(-50%);border:none;background:none;cursor:pointer;font-size:16px">👁</button></div>`)}<p id="lerr" style="color:#C0392B;font-size:16px;display:none">⚠ Identifiant ou mot de passe incorrect</p><button class="btn bp bfull" id="bld" style="margin-bottom:10px">Accéder →</button><button class="btn bl bfull bsm" id="brt">← Retour</button>`;
     document.getElementById("brt").onclick=()=>A.r();
-    document.getElementById("bld").onclick=async()=>{const who=document.getElementById("who").value,pwd=document.getElementById("pwd").value;const ph=await hashPwd(pwd);const adm=ADM.find(a=>a.id===who&&a.pwdh===ph);if(adm){const m=eq.find(e=>e.id===who)||{id:who,nom:"Direction",pr:""};A.s.role="direction";A.s.user=m;K.s("ses",{role:"direction",user:m});A.set({vue:"db"});}else document.getElementById("lerr").style.display="block";};
+    document.getElementById("bld").onclick=async()=>{const who=document.getElementById("who").value,pwd=document.getElementById("pwd").value;const ph=await hashPwd(pwd);const admE=ADM.find(a=>a.id===who);const mE=eq.find(e=>e.id===who);const okDir=admE&&(admE.pwdh===ph||(mE&&mE.pwhash&&mE.pwhash===ph));if(okDir){const m=mE||{id:who,nom:"Direction",pr:""};A.s.role="direction";A.s.user=m;K.s("ses",{role:"direction",user:m});A.set({vue:"db"});}else document.getElementById("lerr").style.display="block";};
   };
   document.getElementById("bs").onclick=()=>{
     document.getElementById("lc").innerHTML=`${fld("Votre nom",sel("whs",sortEq(A.s.eq).map(m=>({v:m.id,l:`${m.nom} ${m.pr} — ${m.sv||""}`})),"","-- Sélectionner --"))}${fld("Mot de passe",`<div style="position:relative"><input type="password" id="pwdsal" placeholder="••••••••" style="padding-right:40px;width:100%"><button type="button" onclick="const i=document.getElementById('pwdsal');i.type=i.type==='password'?'text':'password';this.textContent=i.type==='password'?'👁':'🙈'" style="position:absolute;right:8px;top:50%;transform:translateY(-50%);border:none;background:none;cursor:pointer;font-size:16px">👁</button></div>`)}<p id="lerr2" style="color:#C0392B;font-size:16px;display:none">⚠ Sélectionnez votre nom</p><button class="btn bp bfull" id="bls" style="margin-bottom:10px">Accéder →</button><button class="btn bl bfull bsm" id="brt2">← Retour</button>`;
