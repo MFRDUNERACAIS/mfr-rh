@@ -386,6 +386,7 @@ function cHebdoHOR(horM){
 const H_JOUR_DIRECTION = 8; // heures comptées par jour pour la direction (horaire non planifié)
 function estDirectionPers(mid){ const p=(A.s.eq||[]).find(x=>x.id===mid); return !!(p && p.sv==="Direction"); }
 function heuresTheoJour(mid, dateStr, fr){
+  if(estFerie(dateStr)) return 0; // jour férié français : aucune heure attendue
   const dow=new Date(dateStr+"T12:00:00").getDay(); // 0=dim..6=sam
   // Direction : forfait 8h/jour du lundi au vendredi
   if(estDirectionPers(mid)){
@@ -464,7 +465,7 @@ const K={
 //  FIREBASE — Synchronisation temps réel multi-postes
 // ══════════════════════════════════════════════════════════════════
 // Configuration du projet MFR-Neracais-RH
-const APP_VERSION="v186";
+const APP_VERSION="v188";
 const firebaseConfig = {
   apiKey: "AIzaSyAJNsp-EY6DkT8AWa0824HuZh2Wu2Frce4",
   authDomain: "gestion-rh-mfr-du-neracais.firebaseapp.com",
@@ -583,6 +584,15 @@ function _fusionParClef(primaire, secondaire, clefFn){
   const extra=(secondaire||[]).filter(x=>{ const c=cl(x); return c!=null && !vus.has(c); });
   return [...(primaire||[]), ...extra];
 }
+// Fusion « dernière écriture gagne » par clé : garde, pour chaque clé, l'entrée au _maj le plus récent.
+// Empêche qu'une copie locale périmée écrase la saisie plus récente d'un collègue sur le serveur.
+function _fusionMaj(primaire, secondaire, clefFn){
+  const cl=clefFn||_clefId;
+  const parClef={};
+  (secondaire||[]).forEach(x=>{ const c=cl(x); if(c!=null) parClef[c]=x; });
+  (primaire||[]).forEach(x=>{ const c=cl(x); if(c==null) return; const r=parClef[c]; if(!r || (x._maj||0)>=(r._maj||0)) parClef[c]=x; });
+  return Object.values(parClef);
+}
 // Suppression atomique : retire de la version distante la plus fraîche les items à retirer,
 // en préservant toutes les saisies concurrentes des collègues.
 async function supprimerDe(key, estASupprimer){
@@ -614,7 +624,15 @@ async function supprimerDe(key, estASupprimer){
   }catch(e){ console.error("supprimerDe "+key,e); fbSyncEnCours[key]=false; try{ await fbSave(key,local); }catch(_){} return local; }
 }
 async function fusionSave(key, nouvelleListe, clefFn){
+  const ancien=Array.isArray(A.s[key])?A.s[key]:[];
   const arr=Array.isArray(nouvelleListe)?nouvelleListe:[];
+  // Horodatage des entrées nouvelles ou modifiées (fusion « dernière écriture gagne »)
+  try{
+    const sig=(x)=>{ if(!x||typeof x!=="object") return JSON.stringify(x); const o={}; for(const k in x){ if(k!=="_maj") o[k]=x[k]; } return JSON.stringify(o); };
+    const ancienSig={}; ancien.forEach(x=>{ if(x&&x.id!=null) ancienSig[x.id]=sig(x); });
+    const t=Date.now();
+    arr.forEach(x=>{ if(x&&typeof x==="object"){ const s=sig(x); if(x.id==null || ancienSig[x.id]===undefined || ancienSig[x.id]!==s){ x._maj=t; } } });
+  }catch(e){ console.error("horodatage "+key,e); }
   K.s(key,arr); A.set({[key]:arr}); // MàJ locale + affichage immédiats
   if(!(fbReady && fbDB && FB_COLLECTIONS.includes(key))) return arr;
   const ref=window._fs.doc(fbDB,"mfr-rh",key);
@@ -630,14 +648,14 @@ async function fusionSave(key, nouvelleListe, clefFn){
         const snap=await tx.get(ref);
         let distant=[]; try{ distant=(snap.exists()&&snap.data().data)?JSON.parse(snap.data().data):[]; }catch(e){}
         if(!Array.isArray(distant)) distant=[];
-        res=_fusionParClef(aSync, distant, clefFn);
+        res=_fusionMaj(aSync, distant, clefFn);
         tx.set(ref,{data:JSON.stringify(res),maj:new Date().toISOString()});
       });
     } else {
       const snap=await window._fs.getDoc(ref);
       let distant=[]; try{ distant=(snap.exists()&&snap.data().data)?JSON.parse(snap.data().data):[]; }catch(e){}
       if(!Array.isArray(distant)) distant=[];
-      res=_fusionParClef(aSync, distant, clefFn);
+      res=_fusionMaj(aSync, distant, clefFn);
       await window._fs.setDoc(ref,{data:JSON.stringify(res),maj:new Date().toISOString()});
     }
     if(res){
@@ -8824,6 +8842,7 @@ function rHR(){
 }
 function theoJourDu(mid, jk, ds){
   const p=HOR[mid]; if(!p) return 0;
+  if(estFerie(ds)) return 0; // jour férié français : aucune heure attendue
   const abs=absenceJour(mid, ds);
   if(abs.journee) return 0;
   const full=gHT(mid, jk);
